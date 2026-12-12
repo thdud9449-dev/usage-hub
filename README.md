@@ -23,6 +23,16 @@ python -m pytest
 지정합니다.
 
 CSV 파일은 `python -m attribution --tools tools.csv --usage ledger.csv --output attributed.csv`
-명령으로 처리할 수 있습니다. CLI 컬럼 매핑은 canonical 이름에서 CSV 헤더로
-가는 JSON 객체를 `--tool-column-map` 및 `--usage-column-map`에 전달합니다.
+명령으로 처리할 수 있습니다. `--chunk-size`는 미연결 도구의 구간 전개에 사용할
+청크 행 수이며 기본값은 `50000`입니다. 대용량 데이터에서 메모리 사용량을 조절하거나
+작은 값으로 청크 처리 결과를 확인할 수 있습니다. CLI 컬럼 매핑은 canonical 이름에서
+CSV 헤더로 가는 JSON 객체를 `--tool-column-map` 및 `--usage-column-map`에 전달합니다.
 `summarize_attribution_report`는 상태별 KPI와 원장 대비 귀속 대사표를 반환합니다.
+
+```sh
+python -m attribution \
+  --tools tools.csv \
+  --usage ledger.csv \
+  --output attributed.csv \
+  --chunk-size 50000
+```

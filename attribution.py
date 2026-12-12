@@ -43,15 +43,21 @@ def _canonicalize_columns(frame, required_columns, column_map, frame_name):
         for canonical, source in column_map.items()
         if source != canonical
     }
-    result = frame.rename(columns=rename_map).copy()
-    if result.columns.duplicated().any():
+    renamed_columns = [rename_map.get(column, column) for column in frame.columns]
+    if len(renamed_columns) != len(set(renamed_columns)):
         raise ValueError(f"{frame_name} column map creates duplicate columns.")
-    missing = set(required_columns) - set(result.columns)
+    source_columns = {
+        canonical: column_map.get(canonical, canonical)
+        for canonical in required_columns
+    }
+    missing = set(source_columns.values()) - set(frame.columns)
     if missing:
         raise ValueError(
             f"{frame_name} is missing required columns: {sorted(missing)}"
         )
-    return result[required_columns].copy()
+    result = frame[list(source_columns.values())].copy()
+    result.columns = required_columns
+    return result
 
 
 def _normalize_ids(series):
@@ -64,6 +70,53 @@ def _normalize_ids(series):
     return series.map(normalize)
 
 
+def _to_ns_epoch(series: pd.Series) -> np.ndarray:
+    """Return timestamps as nanosecond epoch integers, independent of resolution."""
+    return series.dt.as_unit("ns").astype("int64").to_numpy()
+
+
+def _expand_interval_chunk(
+    start_ns: np.ndarray,
+    end_ns: np.ndarray,
+    bins_ns: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Expand one bounded set of intervals into bucket positions and overlaps."""
+    num_buckets = len(bins_ns) - 1
+    start_bucket_idx = (
+        np.searchsorted(bins_ns, start_ns, side="right") - 1
+    )
+    end_bucket_idx = (
+        np.searchsorted(bins_ns, end_ns - 1, side="right") - 1
+    )
+    start_bucket_idx = np.clip(start_bucket_idx, 0, num_buckets - 1)
+    end_bucket_idx = np.clip(end_bucket_idx, 0, num_buckets - 1)
+    bucket_counts = np.maximum(end_bucket_idx - start_bucket_idx + 1, 0)
+    pair_count = int(bucket_counts.sum())
+    if pair_count == 0:
+        empty_int = np.array([], dtype=np.int64)
+        return empty_int, empty_int, np.array([], dtype=np.float64)
+
+    row_positions = np.repeat(np.arange(len(start_ns)), bucket_counts)
+    group_offsets = np.arange(pair_count) - np.repeat(
+        np.cumsum(bucket_counts) - bucket_counts, bucket_counts
+    )
+    bucket_idx = start_bucket_idx[row_positions] + group_offsets
+    overlap_seconds = np.maximum(
+        0.0,
+        (
+            np.minimum(end_ns[row_positions], bins_ns[bucket_idx + 1])
+            - np.maximum(start_ns[row_positions], bins_ns[bucket_idx])
+        )
+        / 1e9,
+    )
+    positive_overlap = overlap_seconds > 0
+    return (
+        row_positions[positive_overlap],
+        bucket_idx[positive_overlap],
+        overlap_seconds[positive_overlap],
+    )
+
+
 def attribute_tool_tokens_hybrid(
     df_tools: pd.DataFrame,
     df_usage: pd.DataFrame,
@@ -72,6 +125,7 @@ def attribute_tool_tokens_hybrid(
     allow_negative_tokens: bool = False,
     tool_column_map: Mapping[str, str] | None = None,
     usage_column_map: Mapping[str, str] | None = None,
+    chunk_size: int = 50_000,
 ) -> pd.DataFrame:
     """Attribute usage directly by ID, then distribute unlinked usage by time.
 
@@ -82,6 +136,12 @@ def attribute_tool_tokens_hybrid(
         raise ValueError(
             "duplicate_id_policy must be 'raise' or 'proportional'."
         )
+    if (
+        not isinstance(chunk_size, (int, np.integer))
+        or isinstance(chunk_size, (bool, np.bool_))
+        or chunk_size <= 0
+    ):
+        raise ValueError("chunk_size must be a positive integer.")
 
     if df_tools is None or df_tools.empty:
         return pd.DataFrame(columns=OUTPUT_COLUMNS)
@@ -137,25 +197,41 @@ def attribute_tool_tokens_hybrid(
     if freq_td <= pd.Timedelta(0):
         raise ValueError("bucket_freq must be a positive fixed duration.")
 
-    matched_usage = usage[usage["tool_call_id"].notna()]
-    if not matched_usage.empty:
-        direct_agg = matched_usage.groupby("tool_call_id", as_index=False).agg(
-            id_total_actual_tokens=(
-                "total_tokens",
-                lambda values: values.sum(min_count=1),
-            ),
-            direct_match_count=("tool_call_id", "size"),
-        )
-        tools = tools.merge(direct_agg, on="tool_call_id", how="left")
-    else:
-        tools["id_total_actual_tokens"] = np.nan
-        tools["direct_match_count"] = 0
+    tool_ids = tools["tool_call_id"]
+    usage_ids = usage["tool_call_id"]
+    tool_codes, unique_ids = pd.factorize(tool_ids, sort=False)
+    usage_codes = unique_ids.get_indexer(usage_ids)
+    matched_usage_codes = usage_codes >= 0
+    num_unique_ids = len(unique_ids)
 
-    has_valid_id = tools["tool_call_id"].notna()
-    tools["direct_match_count"] = np.where(
-        has_valid_id, tools["direct_match_count"].fillna(0), 0
-    ).astype(int)
-    tools["is_matched"] = tools["direct_match_count"].gt(0)
+    usage_tokens = usage["total_tokens"].to_numpy(
+        dtype=np.float64, na_value=np.nan
+    )
+    direct_match_counts = np.bincount(
+        usage_codes[matched_usage_codes], minlength=num_unique_ids
+    )
+    valid_token_mask = matched_usage_codes & ~np.isnan(usage_tokens)
+    direct_token_sums = np.bincount(
+        usage_codes[valid_token_mask],
+        weights=usage_tokens[valid_token_mask],
+        minlength=num_unique_ids,
+    )
+    direct_token_counts = np.bincount(
+        usage_codes[valid_token_mask], minlength=num_unique_ids
+    )
+    id_total_actual_tokens = np.full(num_unique_ids, np.nan, dtype=np.float64)
+    ids_with_tokens = direct_token_counts > 0
+    id_total_actual_tokens[ids_with_tokens] = direct_token_sums[ids_with_tokens]
+
+    direct_match_count = np.zeros(len(tools), dtype=np.int64)
+    has_tool_id = tool_codes >= 0
+    direct_match_count[has_tool_id] = direct_match_counts[tool_codes[has_tool_id]]
+    tools["id_total_actual_tokens"] = np.nan
+    tools.loc[has_tool_id, "id_total_actual_tokens"] = id_total_actual_tokens[
+        tool_codes[has_tool_id]
+    ]
+    tools["direct_match_count"] = direct_match_count
+    tools["is_matched"] = direct_match_count > 0
 
     if duplicate_id_policy == "proportional" and tools["is_matched"].any():
         raw_duration = (tools["end_time"] - tools["start_time"]).dt.total_seconds()
@@ -183,81 +259,87 @@ def attribute_tool_tokens_hybrid(
     min_ts = raw_min.floor(bucket_freq)
     max_ts = (raw_max + pd.Timedelta(nanoseconds=1)).ceil(bucket_freq)
     bins = pd.date_range(start=min_ts, end=max_ts, freq=bucket_freq)
-    interval_idx = pd.IntervalIndex.from_breaks(bins, closed="left")
+    bins_ns = bins.as_unit("ns").asi8
+    num_buckets = len(bins_ns) - 1
 
-    usage["bucket"] = pd.cut(usage["timestamp"], bins=interval_idx)
     unattributed_usage = usage[usage["tool_call_id"].isna()]
-    unattributed_pool = (
-        unattributed_usage.groupby("bucket", observed=False)["total_tokens"]
-        .sum(min_count=1)
-        .fillna(0)
-    )
-    if not allow_negative_tokens:
-        unattributed_pool = unattributed_pool.clip(lower=0)
-    unattributed_pool = unattributed_pool.rename("unattributed_pool_tokens")
-
-    unmatched_tools = tools[~tools["is_matched"]]
-    overlap_records = []
-    for row in unmatched_tools.itertuples(index=False):
-        bucket_start = row.start_time.floor(bucket_freq)
-        bucket_end = (row.adj_end_time - pd.Timedelta(nanoseconds=1)).floor(
-            bucket_freq
+    if not unattributed_usage.empty:
+        usage_ns = _to_ns_epoch(unattributed_usage["timestamp"])
+        usage_bucket_idx = np.searchsorted(bins_ns, usage_ns, side="right") - 1
+        valid_usage = (
+            (usage_bucket_idx >= 0) & (usage_bucket_idx < num_buckets)
         )
-
-        current = bucket_start
-        while current <= bucket_end:
-            next_bucket = current + freq_td
-            overlap_start = max(row.start_time, current)
-            overlap_end = min(row.adj_end_time, next_bucket)
-            overlap_seconds = (overlap_end - overlap_start).total_seconds()
-            if overlap_seconds > 0:
-                overlap_records.append(
-                    {
-                        "exec_row_id": row.exec_row_id,
-                        "bucket": pd.Interval(current, next_bucket, closed="left"),
-                        "overlap_sec": overlap_seconds,
-                    }
-                )
-            current = next_bucket
-
-    if overlap_records:
-        overlaps = pd.DataFrame(overlap_records)
-        unmatched_duration = (
-            overlaps.groupby("bucket", observed=False)["overlap_sec"]
-            .sum()
-            .rename("total_unmatched_overlap_sec")
+        usage_tokens = unattributed_usage["total_tokens"].fillna(0).to_numpy(
+            dtype=np.float64
         )
-        overlaps = overlaps.merge(unattributed_pool, on="bucket", how="left")
-        overlaps = overlaps.merge(
-            unmatched_duration, on="bucket", how="left"
+        unattributed_pool = np.bincount(
+            usage_bucket_idx[valid_usage],
+            weights=usage_tokens[valid_usage],
+            minlength=num_buckets,
         )
-
-        if allow_negative_tokens:
-            has_pool = overlaps["unattributed_pool_tokens"].ne(0)
-        else:
-            has_pool = overlaps["unattributed_pool_tokens"].gt(0)
-        has_allocatable_pool = has_pool & overlaps[
-            "total_unmatched_overlap_sec"
-        ].gt(0)
-
-        overlaps["allocated_part"] = np.where(
-            has_allocatable_pool,
-            overlaps["unattributed_pool_tokens"]
-            * (
-                overlaps["overlap_sec"]
-                / overlaps["total_unmatched_overlap_sec"]
-            ),
-            np.nan,
-        )
-        allocated = overlaps.groupby("exec_row_id", as_index=False).agg(
-            raw_allocated_tokens=(
-                "allocated_part",
-                lambda values: values.sum(min_count=1),
-            )
-        )
-        tools = tools.merge(allocated, on="exec_row_id", how="left")
+        if not allow_negative_tokens:
+            unattributed_pool = np.maximum(unattributed_pool, 0.0)
     else:
-        tools["raw_allocated_tokens"] = np.nan
+        unattributed_pool = np.zeros(num_buckets, dtype=np.float64)
+
+    unmatched_indices = np.flatnonzero(~tools["is_matched"].to_numpy())
+    raw_allocated_tokens = np.full(len(tools), np.nan, dtype=np.float64)
+    if len(unmatched_indices):
+        start_ns = _to_ns_epoch(tools["start_time"])[unmatched_indices]
+        end_ns = _to_ns_epoch(tools["adj_end_time"])[unmatched_indices]
+        bucket_overlap_totals = np.zeros(num_buckets, dtype=np.float64)
+
+        for chunk_start in range(0, len(unmatched_indices), chunk_size):
+            chunk_end = min(chunk_start + chunk_size, len(unmatched_indices))
+            _, bucket_idx, overlap_seconds = _expand_interval_chunk(
+                start_ns[chunk_start:chunk_end],
+                end_ns[chunk_start:chunk_end],
+                bins_ns,
+            )
+            bucket_overlap_totals += np.bincount(
+                bucket_idx,
+                weights=overlap_seconds,
+                minlength=num_buckets,
+            )
+
+        for chunk_start in range(0, len(unmatched_indices), chunk_size):
+            chunk_end = min(chunk_start + chunk_size, len(unmatched_indices))
+            chunk_len = chunk_end - chunk_start
+            row_positions, bucket_idx, overlap_seconds = _expand_interval_chunk(
+                start_ns[chunk_start:chunk_end],
+                end_ns[chunk_start:chunk_end],
+                bins_ns,
+            )
+            if not len(overlap_seconds):
+                continue
+
+            pool_tokens = unattributed_pool[bucket_idx]
+            bucket_overlap = bucket_overlap_totals[bucket_idx]
+            has_pool = (
+                pool_tokens != 0.0
+                if allow_negative_tokens
+                else pool_tokens > 0.0
+            ) & (bucket_overlap > 0.0)
+            valid_rows = row_positions[has_pool]
+            allocated_parts = pool_tokens[has_pool] * (
+                overlap_seconds[has_pool] / bucket_overlap[has_pool]
+            )
+            if len(valid_rows):
+                row_allocations = np.bincount(
+                    valid_rows,
+                    weights=allocated_parts,
+                    minlength=chunk_len,
+                )
+                rows_with_allocations = (
+                    np.bincount(valid_rows, minlength=chunk_len) > 0
+                )
+                raw_allocated_tokens[
+                    unmatched_indices[
+                        chunk_start:chunk_end
+                    ][rows_with_allocations]
+                ] = row_allocations[rows_with_allocations]
+
+    tools["raw_allocated_tokens"] = raw_allocated_tokens
 
     tools.loc[tools["is_matched"], "raw_allocated_tokens"] = np.nan
     tools["attribution_status"] = np.select(
@@ -375,6 +457,16 @@ def _parse_column_map(value):
     return mapping
 
 
+def _positive_int(value):
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("chunk_size must be a positive integer.") from error
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("chunk_size must be a positive integer.")
+    return parsed
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Attribute tool token usage from two CSV files."
@@ -389,6 +481,12 @@ def main(argv=None):
         default="raise",
     )
     parser.add_argument("--allow-negative-tokens", action="store_true")
+    parser.add_argument(
+        "--chunk-size",
+        type=_positive_int,
+        default=50_000,
+        help="Maximum unmatched tool rows expanded per pass (default: 50000).",
+    )
     parser.add_argument(
         "--tool-column-map",
         type=_parse_column_map,
@@ -411,6 +509,7 @@ def main(argv=None):
         allow_negative_tokens=args.allow_negative_tokens,
         tool_column_map=args.tool_column_map,
         usage_column_map=args.usage_column_map,
+        chunk_size=args.chunk_size,
     )
     result.to_csv(args.output, index=False)
     return 0
