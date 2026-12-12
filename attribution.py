@@ -1,3 +1,7 @@
+import argparse
+import json
+from collections.abc import Mapping
+
 import numpy as np
 import pandas as pd
 
@@ -16,14 +20,64 @@ TOOL_COLUMNS = ["tool_call_id", "tool_name", "start_time", "end_time"]
 USAGE_COLUMNS = ["tool_call_id", "timestamp", "total_tokens"]
 
 
+def _canonicalize_columns(frame, required_columns, column_map, frame_name):
+    column_map = {} if column_map is None else column_map
+    if not isinstance(column_map, Mapping):
+        raise ValueError(f"{frame_name} column map must be a mapping.")
+
+    if not all(
+        isinstance(canonical, str) and isinstance(source, str)
+        for canonical, source in column_map.items()
+    ):
+        raise ValueError(f"{frame_name} column map names must be strings.")
+
+    unexpected = set(column_map) - set(required_columns)
+    if unexpected:
+        raise ValueError(
+            f"{frame_name} column map has unknown canonical columns: "
+            f"{sorted(unexpected)}"
+        )
+
+    rename_map = {
+        source: canonical
+        for canonical, source in column_map.items()
+        if source != canonical
+    }
+    result = frame.rename(columns=rename_map).copy()
+    if result.columns.duplicated().any():
+        raise ValueError(f"{frame_name} column map creates duplicate columns.")
+    missing = set(required_columns) - set(result.columns)
+    if missing:
+        raise ValueError(
+            f"{frame_name} is missing required columns: {sorted(missing)}"
+        )
+    return result[required_columns].copy()
+
+
+def _normalize_ids(series):
+    def normalize(value):
+        if isinstance(value, str):
+            value = value.strip()
+            return value if value else pd.NA
+        return value
+
+    return series.map(normalize)
+
+
 def attribute_tool_tokens_hybrid(
     df_tools: pd.DataFrame,
     df_usage: pd.DataFrame,
     bucket_freq: str = "1min",
     duplicate_id_policy: str = "raise",
     allow_negative_tokens: bool = False,
+    tool_column_map: Mapping[str, str] | None = None,
+    usage_column_map: Mapping[str, str] | None = None,
 ) -> pd.DataFrame:
-    """Attribute token usage directly by call ID, then by time overlap."""
+    """Attribute usage directly by ID, then distribute unlinked usage by time.
+
+    Column maps use canonical names as keys and input column names as values.
+    All timestamps are normalized to UTC; naive timestamps are interpreted as UTC.
+    """
     if duplicate_id_policy not in {"raise", "proportional"}:
         raise ValueError(
             "duplicate_id_policy must be 'raise' or 'proportional'."
@@ -32,20 +86,19 @@ def attribute_tool_tokens_hybrid(
     if df_tools is None or df_tools.empty:
         return pd.DataFrame(columns=OUTPUT_COLUMNS)
 
-    missing = set(TOOL_COLUMNS) - set(df_tools.columns)
-    if missing:
-        raise ValueError(f"df_tools is missing required columns: {sorted(missing)}")
-
-    tools = df_tools[TOOL_COLUMNS].copy().reset_index(drop=True)
+    tools = _canonicalize_columns(
+        df_tools, TOOL_COLUMNS, tool_column_map, "df_tools"
+    ).reset_index(drop=True)
     tools["exec_row_id"] = np.arange(len(tools))
+    tools["tool_call_id"] = _normalize_ids(tools["tool_call_id"])
 
     valid_ids = tools["tool_call_id"].dropna()
     if duplicate_id_policy == "raise" and valid_ids.duplicated().any():
         duplicates = valid_ids[valid_ids.duplicated()].unique().tolist()[:5]
         raise ValueError(f"Duplicate tool_call_id values in df_tools: {duplicates}")
 
-    tools["start_time"] = pd.to_datetime(tools["start_time"])
-    tools["end_time"] = pd.to_datetime(tools["end_time"])
+    tools["start_time"] = pd.to_datetime(tools["start_time"], utc=True)
+    tools["end_time"] = pd.to_datetime(tools["end_time"], utc=True)
     if tools["start_time"].isna().any() or tools["end_time"].isna().any():
         raise ValueError("df_tools start_time and end_time must not contain NaT.")
     if (tools["end_time"] < tools["start_time"]).any():
@@ -62,12 +115,11 @@ def attribute_tool_tokens_hybrid(
         tools["time_allocated_tokens"] = np.nan
         return tools[OUTPUT_COLUMNS]
 
-    missing = set(USAGE_COLUMNS) - set(df_usage.columns)
-    if missing:
-        raise ValueError(f"df_usage is missing required columns: {sorted(missing)}")
-
-    usage = df_usage[USAGE_COLUMNS].copy()
-    usage["timestamp"] = pd.to_datetime(usage["timestamp"])
+    usage = _canonicalize_columns(
+        df_usage, USAGE_COLUMNS, usage_column_map, "df_usage"
+    )
+    usage["tool_call_id"] = _normalize_ids(usage["tool_call_id"])
+    usage["timestamp"] = pd.to_datetime(usage["timestamp"], utc=True)
     if usage["timestamp"].isna().any():
         raise ValueError("df_usage timestamp must not contain NaT.")
 
@@ -224,3 +276,145 @@ def attribute_tool_tokens_hybrid(
     tools["time_allocated_tokens"] = tools["raw_allocated_tokens"].round(2)
 
     return tools[OUTPUT_COLUMNS]
+
+
+def summarize_attribution_report(
+    attributed_tools: pd.DataFrame,
+    df_usage: pd.DataFrame,
+    usage_column_map: Mapping[str, str] | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Return KPI totals and a ledger-to-attribution reconciliation table."""
+    required_result = set(OUTPUT_COLUMNS)
+    missing = required_result - set(attributed_tools.columns)
+    if missing:
+        raise ValueError(
+            f"attributed_tools is missing required columns: {sorted(missing)}"
+        )
+    usage = _canonicalize_columns(
+        df_usage, USAGE_COLUMNS, usage_column_map, "df_usage"
+    )
+    usage["tool_call_id"] = _normalize_ids(usage["tool_call_id"])
+    usage["total_tokens"] = pd.to_numeric(usage["total_tokens"], errors="raise")
+
+    def total(values):
+        return values.sum(min_count=1) if values.notna().any() else 0.0
+
+    statuses = attributed_tools["attribution_status"]
+    actual_tokens = total(attributed_tools["actual_tokens"])
+    allocated_tokens = total(attributed_tools["time_allocated_tokens"])
+    direct_ledger = total(
+        usage.loc[usage["tool_call_id"].notna(), "total_tokens"]
+    )
+    unattributed_ledger = total(
+        usage.loc[usage["tool_call_id"].isna(), "total_tokens"]
+    )
+    total_ledger = total(usage["total_tokens"])
+    direct_count = int(statuses.eq("DIRECT_MATCHED").sum())
+    missing_tokens_count = int(
+        statuses.eq("DIRECT_MATCHED_MISSING_TOKENS").sum()
+    )
+    fallback_count = int(statuses.eq("UNATTRIBUTED_FALLBACK").sum())
+    no_attribution_count = int(statuses.eq("NO_ATTRIBUTION").sum())
+    attributed_total = actual_tokens + allocated_tokens
+
+    summary = pd.DataFrame(
+        [
+            {
+                "execution_count": len(attributed_tools),
+                "direct_matched_count": direct_count,
+                "direct_matched_missing_tokens_count": missing_tokens_count,
+                "fallback_count": fallback_count,
+                "no_attribution_count": no_attribution_count,
+                "actual_tokens": actual_tokens,
+                "time_allocated_tokens": allocated_tokens,
+                "ledger_tokens": total_ledger,
+                "attributed_tokens": attributed_total,
+                "unattributed_difference": total_ledger - attributed_total,
+            }
+        ]
+    )
+    reconciliation = pd.DataFrame(
+        [
+            {
+                "ledger_category": "direct_id_usage",
+                "ledger_tokens": direct_ledger,
+                "attributed_tokens": actual_tokens,
+                "difference": direct_ledger - actual_tokens,
+            },
+            {
+                "ledger_category": "unattributed_usage",
+                "ledger_tokens": unattributed_ledger,
+                "attributed_tokens": allocated_tokens,
+                "difference": unattributed_ledger - allocated_tokens,
+            },
+            {
+                "ledger_category": "total",
+                "ledger_tokens": total_ledger,
+                "attributed_tokens": attributed_total,
+                "difference": total_ledger - attributed_total,
+            },
+        ]
+    )
+    return {"summary": summary, "reconciliation": reconciliation}
+
+
+def _parse_column_map(value):
+    try:
+        mapping = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise argparse.ArgumentTypeError(
+            f"column map must be valid JSON: {error}"
+        ) from error
+    if not isinstance(mapping, dict) or not all(
+        isinstance(key, str) and isinstance(column, str)
+        for key, column in mapping.items()
+    ):
+        raise argparse.ArgumentTypeError(
+            "column map must be a JSON object of string names."
+        )
+    return mapping
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Attribute tool token usage from two CSV files."
+    )
+    parser.add_argument("--tools", required=True, help="Tool executions CSV.")
+    parser.add_argument("--usage", required=True, help="Token usage ledger CSV.")
+    parser.add_argument("--output", required=True, help="Output CSV path.")
+    parser.add_argument("--bucket-freq", default="1min")
+    parser.add_argument(
+        "--duplicate-id-policy",
+        choices=("raise", "proportional"),
+        default="raise",
+    )
+    parser.add_argument("--allow-negative-tokens", action="store_true")
+    parser.add_argument(
+        "--tool-column-map",
+        type=_parse_column_map,
+        default=None,
+        help='JSON map from canonical names to CSV columns, e.g. {"tool_call_id":"call_id"}.',
+    )
+    parser.add_argument(
+        "--usage-column-map",
+        type=_parse_column_map,
+        default=None,
+        help='JSON map from canonical names to CSV columns, e.g. {"timestamp":"created_at"}.',
+    )
+    args = parser.parse_args(argv)
+
+    result = attribute_tool_tokens_hybrid(
+        pd.read_csv(args.tools),
+        pd.read_csv(args.usage),
+        bucket_freq=args.bucket_freq,
+        duplicate_id_policy=args.duplicate_id_policy,
+        allow_negative_tokens=args.allow_negative_tokens,
+        tool_column_map=args.tool_column_map,
+        usage_column_map=args.usage_column_map,
+    )
+    result.to_csv(args.output, index=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
